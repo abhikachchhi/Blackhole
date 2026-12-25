@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black hole</title>
+<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+canvas[data-dragging] { cursor: grabbing; }
+#help { position: fixed; bottom: max(16px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); color: #d2d2d2; font: 12px/1.5 system-ui, sans-serif; text-align: center; white-space: nowrap; opacity: .68; pointer-events: none; user-select: none; }
+@media (pointer: coarse) { #help { font-size: 11px; } }
+#error { position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem; font: 15px/1.5 system-ui, sans-serif; color: #ddd; text-align: center; }
+#error[hidden] { display: none; }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="Animated black hole with a gravitationally lensed accretion disk"></canvas>
+<div id="help">Drag to orbit · Scroll or pinch to zoom · R to reset</div>
+<div id="error" hidden></div>
+
+<script type="x-shader/x-vertex" id="vertex">#version 300 es
+precision highp float;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+</script>
+
+<script type="x-shader/x-fragment" id="fragment">#version 300 es
+precision highp float;
+uniform vec2 uResolution;
+uniform float uPhase;
+uniform vec3 uCamera;
+uniform float uExposure;
+out vec4 fragColor;
+
+const float PI = 3.141592653589793;
+const float RS = 0.78;
+const float INNER = 2.34;
+const float OUTER = 11.5;
+
+// Deterministic 2D noise; no downloaded textures.
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f*f*(3.0-2.0*f);
+    return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),
+               mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
+}
+float cloud(vec2 p) {
+    return .54*noise2(p) + .26*noise2(p*2.03+17.4)
+        + .13*noise2(p*4.07+31.7) + .07*noise2(p*8.11+5.3);
+}
+
+// 3D Schwarzschild-inspired ray equation. The conserved squared
+// angular momentum controls ray curvature around the central mass.
+vec3 accel(vec3 p, float h2) {
+    float r2 = max(dot(p,p), 0.15);
+    return -1.5 * RS * h2 * p / (r2*r2*sqrt(r2));
+}
+
+// Periodic layers rotate at different integer multiples of the base
+// cycle. The animation repeats seamlessly without camera motion.
+float swirl(float r, float theta, float rotation, float freq) {
+    float a = theta - rotation - 5.0*log(r);
+    vec2 ring = vec2(cos(a), sin(a));
+    return cloud(ring * freq + vec2(r*5.2, r*2.4));
+}
+
+vec4 diskAt(vec3 p, vec3 outgoing) {
+    float r = length(p.xz);
+    if (r < INNER || r > OUTER) return vec4(0.0);
+    float a = atan(p.z,p.x);
+    float x = (r-INNER)/(OUTER-INNER);
+
+    // A tapered disk, hottest immediately outside the inner edge.
+    float innerFade = smoothstep(INNER, INNER+.14, r);
+    float outerFade = 1.0-smoothstep(OUTER-2.6, OUTER, r);
+    float edge = innerFade * outerFade;
+    float fast = swirl(r,a,uPhase*3.0,12.0);
+    float medium = swirl(r,a,uPhase*2.0,8.0);
+    float slow = swirl(r,a,uPhase,5.0);
+    float turbulence = mix(fast,medium,smoothstep(.05,.55,x));
+    turbulence = mix(turbulence,slow,smoothstep(.42,1.0,x));
+    float filament = .5 + .5*sin(40.0*log(r) + 10.0*medium
+                              + 3.0*sin(3.0*a-uPhase*2.0));
+    float streak = pow(max(0.0, filament), 2.6);
+    float structure = .28 + 1.35*turbulence*turbulence + .52*streak;
+    float hot = exp(-3.3*x);
+    vec3 base = mix(vec3(.075,.20,.52), vec3(.24,.70,1.0), pow(hot,.60));
+    base = mix(base,vec3(.85,.96,1.0),pow(hot,3.0));
+
+    // Special-relativistic-inspired Doppler beaming and redshift.
+    vec3 tangent = normalize(vec3(-p.z,0.0,p.x));
+    float beta = min(.58,sqrt(RS/(2.0*max(r-RS,.1))));
+    float doppler = sqrt(1.0-beta*beta) / (1.0-beta*dot(tangent,outgoing));
+    float beam = pow(doppler, 3.0);
+    float gravity = sqrt(max(.01,1.0-RS/r));
+    base = mix(base,vec3(.72,.88,1.0),clamp((doppler-1.0)*.8,0.0,.35));
+
+    float density = edge * (.38 + .85*turbulence);
+    // At shallow viewing angles the optical path through the disk
+    // is longer, while opacity remains bounded.
+    float alpha = 1.0-exp(-density * .33 / max(.13,abs(outgoing.y)));
+    float innerDistance = (r-INNER-.22)/.36;
+    float innerGlow = 1.35*exp(-innerDistance*innerDistance);
+    float emission = edge * (.32+4.75*hot+innerGlow) * structure * beam * gravity;
+    return vec4(base*emission, alpha);
+}
+
+void main() {
+    vec2 uv = (2.0*gl_FragCoord.xy - uResolution) / min(uResolution.x,uResolution.y);
+    // The user-controlled camera is held steady when not interacting.
+    vec3 eye = uCamera;
+    vec3 forward = normalize(-eye);
+    vec3 right = normalize(cross(forward,vec3(0,1,0)));
+    vec3 up = cross(right,forward);
+    // Allow a slightly wider field of view on narrow/square screens
+    // to keep the enlarged disk in frame, without changing the orbit.
+    float aspect = uResolution.x/uResolution.y;
+    float fov = .49*max(1.32,2.30/max(1.0,aspect));
+    vec3 d = normalize(forward + fov*(uv.x*right+uv.y*up));
+    vec3 p = eye;
+
+    float h2 = dot(cross(p,d),cross(p,d));
+    vec3 light = vec3(0.0);
+    float transmittance = 1.0;
+    float closest = length(p);
+
+    // Velocity-Verlet integration with adaptive steps and thin-disk
+    // crossing tests. Rays can intersect the disk more than once,
+    // revealing the secondary lensed image above and below the shadow.
+    for (int i=0; i<156; i++) {
+        float r = length(p);
+        if (r < RS*1.006 || transmittance < .018) break;
+        if (r > 24.0 && dot(p,d)>0.0) break;
+
+        float dt = clamp(r*.085,.025,.48);
+        vec3 ac = accel(p,h2);
+        vec3 q = p + d*dt + .5*ac*dt*dt;
+        vec3 nd = d + .5*(ac+accel(q,h2))*dt;
+        closest = min(closest,length(q));
+
+        if ((p.y>0.0 && q.y<=0.0) || (p.y<0.0 && q.y>=0.0)) {
+            float fraction = p.y/(p.y-q.y);
+            vec3 crossing = mix(p,q,fraction);
+            vec3 viewDir = -normalize(mix(d,nd,fraction));
+            vec4 gas = diskAt(crossing,viewDir);
+            light += transmittance * gas.rgb * gas.a;
+            transmittance *= (1.0-gas.a);
+        }
+
+        p=q;
+        d=nd;
+    }
+
+    // A narrow cool scattering shoulder on the bright lensed disk.
+    // There is deliberately no starfield, nebula, or background asset.
+    float luminance = dot(light,vec3(.2126,.7152,.0722));
+    light += vec3(.25,.58,1.0) * max(0.0,luminance-1.0)*.095;
+    light = 1.0-exp(-light*uExposure);
+    light = pow(max(light,vec3(0.0)),vec3(1.0/2.2));
+    fragColor=vec4(light,1.0);
+}
+</script>
+
+<script>
+(() => {
+    'use strict';
+
+    const canvas = document.getElementById('scene');
+    const error = document.getElementById('error');
+    const fail = message => { error.textContent = message; error.hidden = false; };
+    const gl = canvas.getContext('webgl2', {
+        alpha: false, antialias: false, depth: false, stencil: false,
+        preserveDrawingBuffer: false, powerPreference: 'high-performance'
+    });
+    if (!gl) { fail('This black-hole effect requires WebGL 2.'); return; }
+
+    function compile(type, id) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, document.getElementById(id).textContent.trim());
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            const msg = gl.getShaderInfoLog(shader);
+            gl.deleteShader(shader);
+            throw Error(msg || 'Shader compilation failed');
+        }
+        return shader;
+    }
+
+    let program, vao;
+    try {
+        program = gl.createProgram();
+        const vs = compile(gl.VERTEX_SHADER, 'vertex');
+        const fs = compile(gl.FRAGMENT_SHADER, 'fragment');
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
+        gl.linkProgram(program);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            throw Error(gl.getProgramInfoLog(program) || 'Shader linking failed');
+        }
+        gl.useProgram(program);
+        vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+    } catch (e) {
+        fail('Rendering failed: ' + e.message);
+        console.error(e);
+        return;
+    }
+
+    const loc = {
+        resolution: gl.getUniformLocation(program, 'uResolution'),
+        phase: gl.getUniformLocation(program, 'uPhase'),
+        camera: gl.getUniformLocation(program, 'uCamera'),
+        exposure: gl.getUniformLocation(program, 'uExposure')
+    };
+    gl.uniform1f(loc.exposure, 1.15);
+
+    // Scale internal resolution based on measured frame rate while
+    // preserving the composition and aspect ratio of the page.
+    let pixelBudget = 700000;
+    let pendingResize = true;
+    let paused = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let time = 0, prev = 0, frameCount = 0, measureStart = 0;
+    let request = 0, lastAdjust = 0;
+    const cycleSeconds = 36;
+
+    // Spherical orbit about the world origin. Keep a small clearance
+    // from the poles and the disk to avoid a singular camera basis.
+    const initialRadius = Math.hypot(3.5,15.3);
+    const initialElevation = Math.atan2(3.5,15.3);
+    let azimuth = 0, elevation = initialElevation, radius = initialRadius;
+    const clamp = (n,min,max) => Math.min(max,Math.max(min,n));
+    const pointers = new Map();
+    const dragSensitivity = .0045;
+
+    function orbit(dx,dy) {
+        azimuth -= dx*dragSensitivity;
+        elevation = clamp(elevation + dy*dragSensitivity,-1.49,1.49);
+        schedule();
+    }
+
+    function zoom(factor) {
+        radius = clamp(radius*factor,12.1,27.0);
+        schedule();
+    }
+
+    function resetView() {
+        azimuth=0; elevation=initialElevation; radius=initialRadius;
+        schedule();
+    }
+
+    function measureGesture() {
+        const points = [...pointers.values()];
+        if (points.length===1) return {x:points[0].x,y:points[0].y,d:0};
+        const a=points[0],b=points[1];
+        return {x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.hypot(a.x-b.x,a.y-b.y)};
+    }
+
+    canvas.addEventListener('pointerdown',e=>{
+        if(e.pointerType==='mouse' && e.button!==0)return;
+        canvas.setPointerCapture(e.pointerId);
+        pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+        canvas.setAttribute('data-dragging','');
+    });
+    canvas.addEventListener('pointermove',e=>{
+        if(!pointers.has(e.pointerId))return;
+        const before=measureGesture();
+        pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+        const after=measureGesture();
+        orbit(after.x-before.x,after.y-before.y);
+        if(before.d>2 && after.d>2) zoom(before.d/after.d);
+    });
+    const endPointer=e=>{
+        pointers.delete(e.pointerId);
+        if(!pointers.size)canvas.removeAttribute('data-dragging');
+    };
+    canvas.addEventListener('pointerup',endPointer);
+    canvas.addEventListener('pointercancel',endPointer);
+    canvas.addEventListener('lostpointercapture',endPointer);
+    canvas.addEventListener('wheel',e=>{
+        e.preventDefault();
+        const delta=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?canvas.clientHeight:1);
+        zoom(Math.exp(clamp(delta,-180,180)*.0016));
+    },{passive:false});
+    canvas.addEventListener('dblclick',resetView);
+    if(matchMedia('(pointer: coarse)').matches)
+        document.getElementById('help').textContent='Drag to orbit · Pinch to zoom';
+
+    function resize() {
+        const w = Math.max(1, canvas.clientWidth);
+        const h = Math.max(1, canvas.clientHeight);
+        const scale = Math.min(devicePixelRatio || 1, 1.5, Math.sqrt(pixelBudget/(w*h)));
+        canvas.width = Math.max(1, Math.round(w*scale));
+        canvas.height = Math.max(1, Math.round(h*scale));
+        gl.viewport(0,0,canvas.width,canvas.height);
+        gl.uniform2f(loc.resolution,canvas.width,canvas.height);
+        pendingResize = false;
+    }
+
+    function draw(now) {
+        request = 0;
+        if (pendingResize) resize();
+        const dt = prev ? Math.min((now-prev)/1000,.10) : 0;
+        prev=now;
+        if (!paused && !document.hidden) time=(time+dt)%cycleSeconds;
+        gl.uniform1f(loc.phase, time/cycleSeconds*Math.PI*2);
+        const horizontal=radius*Math.cos(elevation);
+        gl.uniform3f(loc.camera,horizontal*Math.sin(azimuth),radius*Math.sin(elevation),horizontal*Math.cos(azimuth));
+        gl.drawArrays(gl.TRIANGLES,0,3);
+
+        if (!paused && !document.hidden) {
+            frameCount++;
+            if (!measureStart) measureStart=now;
+            if (now-measureStart>1800) {
+                const fps=frameCount*1000/(now-measureStart);
+                if (now-lastAdjust>3000) {
+                    let next=pixelBudget;
+                    if(fps<26) next=Math.max(300000,pixelBudget*.78);
+                    else if(fps>52) next=Math.min(1100000,pixelBudget*1.10);
+                    if (next!==pixelBudget) {
+                        pixelBudget=next;
+                        pendingResize=true;
+                        lastAdjust=now;
+                    }
+                }
+                measureStart=now;
+                frameCount=0;
+            }
+            request=requestAnimationFrame(draw);
+        }
+    }
+
+    function schedule() { if (!request) request=requestAnimationFrame(draw); }
+    window.addEventListener('resize', () => { pendingResize=true; schedule(); });
+    document.addEventListener('visibilitychange', () => {
+        prev=0; measureStart=0; frameCount=0;
+        if (!document.hidden) schedule();
+    });
+    // Keyboard equivalents: arrow keys orbit, +/- zoom, R resets.
+    window.addEventListener('keydown', e => {
+        if(e.code==='Space') { e.preventDefault(); paused=!paused; prev=0; schedule(); }
+        if(e.code==='KeyR') { time=0; prev=0; resetView(); }
+        if(e.code==='ArrowLeft') { e.preventDefault(); orbit(-28,0); }
+        if(e.code==='ArrowRight') { e.preventDefault(); orbit(28,0); }
+        if(e.code==='ArrowUp') { e.preventDefault(); orbit(0,-28); }
+        if(e.code==='ArrowDown') { e.preventDefault(); orbit(0,28); }
+        if(e.key==='+' || e.key==='=') zoom(.90);
+        if(e.key==='-') zoom(1.12);
+    });
+    canvas.addEventListener('webglcontextlost', e => {
+        e.preventDefault();
+        if(request) cancelAnimationFrame(request);
+        request=0;
+        fail('The graphics context was lost. Reload the page to restart the effect.');
+    });
+    schedule();
+})();
+</script>
+</body>
+</html>
